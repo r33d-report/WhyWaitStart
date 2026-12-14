@@ -21,7 +21,7 @@ async function db(c,path,{method='GET',body,prefer,token}={}){
  if(prefer)headers.Prefer=prefer;
  return call(c.base+path,{method,headers,body:body===undefined?undefined:JSON.stringify(body)});
 }
-async function stripe(c,path,form){return call('https://api.stripe.com/v1'+path,{method:form?'POST':'GET',headers:{Authorization:'Bearer '+c.stripe,'Stripe-Version':'2022-11-15',...(form?{'Content-Type':'application/x-www-form-urlencoded'}:{})},body:form});}
+async function stripe(c,path,form){return call('https://api.stripe.com/v1'+path,{method:form?'POST':'GET',headers:{Authorization:'Bearer '+c.stripe,'Stripe-Version':'2026-11-18.endive',...(form?{'Content-Type':'application/x-www-form-urlencoded'}:{})},body:form});}
 async function admin(c,req){const token=req.headers.get('Authorization')?.match(/^Bearer (.+)$/)?.[1];if(!token||!env().SUPABASE_PUBLISHABLE_KEY)return false;try{return await db(c,'/rest/v1/rpc/is_wws_admin',{method:'POST',body:{},token})===true}catch{return false}}
 async function getOrder(c,id){if(!uuid.test(id||''))fail(404,'Order not found.');const rows=await db(c,'/rest/v1/wws_orders?id=eq.'+id+'&select=*');if(!rows?.length||rows[0].mode!==c.mode)fail(404,'Order not found.');return rows[0];}
 async function products(c,ids){const query='&id=in.('+ids.join(',')+')';const [rows,files]=await Promise.all([db(c,'/rest/v1/wws_content?select=id,title,price_cents&kind=eq.product&status=eq.published'+query),db(c,'/rest/v1/wws_product_files?select=product_id,object_path,filename&product_id=in.('+ids.join(',')+')')]);return ids.map(id=>{const p=rows.find(r=>r.id===id),f=files.find(r=>r.product_id===id);if(!p||!f||!f.object_path.startsWith(id+'/')||!Number.isInteger(p.price_cents)||p.price_cents<50)fail(409,'One or more items are not yet available for purchase. Please remove unavailable items.');return {id,title:p.title,price_cents:p.price_cents,path:f.object_path,filename:f.filename};});}
@@ -31,7 +31,7 @@ async function checkout(c,req){
  if(!Array.isArray(ids)||ids.length<1||ids.length>10||ids.some(id=>typeof id!=='string'||!uuid.test(id))||new Set(ids).size!==ids.length)fail(400,'Invalid shopping bag.');
  const items=await products(c,ids),amount=items.reduce((s,p)=>s+p.price_cents,0),id=randomUUID(),receipt=randomBytes(32).toString('hex');
  await db(c,'/rest/v1/wws_orders',{method:'POST',body:{id,receipt_hash:sha(receipt),mode:c.mode,amount_cents:amount,items},prefer:'return=minimal'});
- const form=new URLSearchParams({mode:'payment', 'payment_method_types[0]':'card', 'metadata[wws_order_id]':id,success_url:c.site+'/purchase?order='+id+'&session_id={CHECKOUT_SESSION_ID}#receipt='+receipt,cancel_url:c.site+'/#shop'});
+ const form=new URLSearchParams({mode:'payment', 'allowed_payment_method_types[0]':'card', 'managed_payments[enabled]':'false', 'metadata[wws_order_id]':id,success_url:c.site+'/purchase?order='+id+'&session_id={CHECKOUT_SESSION_ID}#receipt='+receipt,cancel_url:c.site+'/#shop'});
  items.forEach((p,i)=>{const pre='line_items['+i+']';form.set(pre+'[quantity]','1');form.set(pre+'[price_data][currency]','usd');form.set(pre+'[price_data][unit_amount]',String(p.price_cents));form.set(pre+'[price_data][product_data][name]',p.title);});
  const session=await stripe(c,'/checkout/sessions',form);
  if(session.livemode!==(c.mode==='live')||!session.url?.startsWith('https://checkout.stripe.com/'))fail(502,'Unexpected checkout response.');
