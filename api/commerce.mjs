@@ -8,10 +8,10 @@ const sha = v => createHash('sha256').update(v).digest('hex');
 const equal = (a,b) => typeof a==='string'&&typeof b==='string'&&a.length===b.length&&timingSafeEqual(Buffer.from(a),Buffer.from(b));
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 function config(){
- const e=env(),mode=e.WWS_COMMERCE_MODE, stripe=e.STRIPE_SECRET_KEY||'',key=e.SUPABASE_SERVER_KEY||'',base=(e.SUPABASE_URL||'').replace(/\/$/,'');
+ const e=env(),mode=e.WWS_COMMERCE_MODE, stripe=(mode==='live'?e.STRIPE_LIVE_SECRET_KEY:e.STRIPE_SECRET_KEY)||'',webhook=mode==='live'?e.STRIPE_LIVE_WEBHOOK_SECRET:e.STRIPE_WEBHOOK_SECRET,key=e.SUPABASE_SERVER_KEY||'',base=(e.SUPABASE_URL||'').replace(/\/$/,'');
  const site=(e.WWS_SITE_URL||'').replace(/\/$/,'');
- if(!['test','live'].includes(mode)||!new RegExp('^(sk|rk)_'+mode+'_').test(stripe)||!key||!/^https:\/\/[a-z0-9]+\.supabase\.co$/.test(base)||!/^https:\/\/[a-z0-9.-]+$/.test(site)||!e.STRIPE_WEBHOOK_SECRET?.startsWith('whsec_'))return null;
- return {mode,stripe,key,base,site,webhook:e.STRIPE_WEBHOOK_SECRET};
+ if(!['test','live'].includes(mode)||!new RegExp('^(sk|rk)_'+mode+'_').test(stripe)||!key||!/^https:\/\/[a-z0-9]+\.supabase\.co$/.test(base)||!/^https:\/\/[a-z0-9.-]+$/.test(site)||!webhook?.startsWith('whsec_'))return null;
+ return {mode,stripe,key,base,site,webhook};
 }
 async function call(url,options){const r=await fetch(url,{...options,cache:'no-store',signal:AbortSignal.timeout(12000)});let data;try{data=await r.json()}catch{data=null}if(!r.ok){console.error('Commerce upstream failure',new URL(url).hostname,r.status);fail(502,'Payment service temporarily unavailable.')}return data;}
 async function db(c,path,{method='GET',body,prefer,token}={}){
