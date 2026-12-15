@@ -81,7 +81,7 @@ async function verifiedStudent(c, req) {
 
 async function studentOrders(c, student) {
   // Claim unclaimed purchases only. An order claimed by a verified account is never reassigned.
-  await db(c, accessTable + '?mode=eq.' + c.mode + '&student_id=is.null&buyer_email=eq.' + encodeURIComponent(JSON.stringify(student.email)), {
+  await db(c, accessTable + '?mode=eq.' + c.mode + '&student_id=is.null&buyer_email=eq.' + encodeURIComponent(student.email), {
     method: 'PATCH', body: { student_id: student.id }, prefer: 'return=minimal',
   });
   return db(c, accessTable + '?select=order_id,course_id&student_id=eq.' + student.id + '&mode=eq.' + c.mode);
