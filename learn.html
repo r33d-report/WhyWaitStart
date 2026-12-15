@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta name="robots" content="noindex, nofollow">
+  <title>My Courses | Why Wait Start</title>
+  <link rel="icon" href="/favicon.svg">
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/learn.css">
+  <script src="/backend-config.js" defer></script>
+  <script src="/backend.js" defer></script>
+  <script src="/learn.js" defer></script>
+</head>
+<body class="learning-body">
+  <header class="learning-header">
+    <a class="learning-brand" href="/" aria-label="Why Wait Start home">
+      <img src="/favicon.svg" alt="" width="44" height="44">
+      <span>WHY WAIT<br>START.</span>
+    </a>
+    <nav aria-label="Learning Studio">
+      <a href="/#courses">Browse courses</a>
+      <button type="button" class="btn outline" id="sign-out" hidden>Sign out</button>
+    </nav>
+  </header>
+  <main class="learning-main">
+    <p id="learning-status" role="status" aria-live="polite">Loading your Learning Studio…</p>
+    <section class="learning-signin" id="sign-in-panel" hidden>
+      <span class="kicker">THE LEARNING STUDIO</span>
+      <h1>My Courses</h1>
+      <p>Enter the email you used at checkout. We’ll send a secure sign-in link to your inbox.</p>
+      <form id="student-sign-in">
+        <label for="student-email">Email address</label>
+        <input id="student-email" name="email" type="email" autocomplete="email" maxlength="254" required>
+        <button class="btn dark" type="submit">Send sign-in link</button>
+      </form>
+      <p class="learning-note">Open the link in this browser. For purchase or sign-in help, <a href="mailto:support@whywaitstart.com">contact support</a>.</p>
+    </section>
+    <section id="student-library" hidden>
+      <span class="kicker">THE LEARNING STUDIO</span>
+      <h1>My Courses</h1>
+      <p>Pick a course to start or pick up where you left off.</p>
+      <div class="learning-courses" id="student-courses"></div>
+    </section>
+    <section id="student-player" hidden>
+      <button type="button" class="textlink" id="back-to-courses">← My Courses</button>
+      <h1 id="course-title" tabindex="-1"></h1>
+      <div class="course-progress">
+        <label id="progress-label" for="progress-meter"></label>
+        <progress id="progress-meter" value="0" max="1"></progress>
+      </div>
+      <div class="lesson-workspace">
+        <aside class="lesson-sidebar" aria-label="Course modules">
+          <h2>Course modules</h2>
+          <ol id="lesson-list"></ol>
+        </aside>
+        <article class="lesson-reader">
+          <p class="kicker" id="lesson-position"></p>
+          <h2 id="lesson-title" tabindex="-1"></h2>
+          <div id="lesson-body"></div>
+          <div class="lesson-controls">
+            <button type="button" class="btn outline" id="save-worksheet" hidden>Download worksheet</button>
+            <button type="button" class="btn dark" id="complete-lesson">Mark complete &amp; continue</button>
+          </div>
+        </article>
+      </div>
+    </section>
+  </main>
+  <footer class="learning-footer">
+    <a href="/privacy">Privacy Policy</a>
+    <a href="/terms">Terms &amp; Conditions</a>
+    <a href="mailto:support@whywaitstart.com">Contact support</a>
+  </footer>
+</body>
+</html>

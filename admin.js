@@ -9,7 +9,7 @@ function kindChange(){const k=f.kind.value,cat=f.category.value;f.category.repla
 function stateLabel(s){text('#recordState',s);$('#recordState').className='state '+s}
 function list(){const query=$('#search').value.toLowerCase();const rows=items.filter(x=>(filter==='all'||filter===x.kind)&&x.title.toLowerCase().includes(query));const nodes=rows.map(x=>{let b=document.createElement('button');b.className='record'+(x.id===selected?.id?' active':'');b.type='button';let left=document.createElement('span'),title=document.createElement('strong'),sub=document.createElement('small'),st=document.createElement('span');title.textContent=x.title;sub.textContent=x.kind+' • '+x.category;left.append(title,sub);st.className='state '+x.status;st.textContent=x.status;b.append(left,st);b.onclick=()=>edit(x);return b});if(!nodes.length){const p=document.createElement('p');p.textContent='No matching items.';nodes.push(p)}$('#list').replaceChildren(...nodes);for(const k of ['product','guide','course'])text('#'+k+'Count',items.filter(x=>x.kind===k).length);text('#publishedCount',items.filter(x=>x.status==='published').length)}
 function lines(v){return String(v||'').split(/\r?\n/).map(x=>x.trim()).filter(Boolean)}
-function edit(row=null){epoch++;selected=row;fileRow=null;form.reset();f.kind.disabled=false;f.kind.value=row?.kind||'product';kindChange();let p=row?.payload||{};f.kind.disabled=!!row;f.category.value=row?.category||categories[f.kind.value][0];f.status.value=row?.status||'draft';f.title.value=row?.title||'';f.description.value=row?.description||'';f.price.value=(row?.price_cents||0)/100;f.cover.value=p.cover||'';f.color.value=p.color||'g';f.sort_order.value=row?.sort_order??100;f.format.value=p.format||'';f.contents.value=(p.contents||[]).join('\n');f.time.value=p.time||'';f.intro.value=p.intro||'';f.steps.value=(p.steps||[]).map(s=>s[0]+' | '+s[1]).join('\n');f.task.value=p.task||'';f.meta.value=p.meta||'';f.modules.value=(p.modules||[]).join('\n');text('#editorTitle',row?'Edit content':'New content');stateLabel(f.status.value);msg('#message','');$('#fileInput').value='';text('#fileInfo','');$('#filePreview').hidden=true;list();if(row?.kind==='product')loadFile(row.id,epoch)}
+function edit(row=null){epoch++;selected=row;fileRow=null;form.reset();f.kind.disabled=false;f.kind.value=row?.kind||'product';kindChange();let p=row?.payload||{};f.kind.disabled=!!row;f.category.value=row?.category||categories[f.kind.value][0];f.status.value=row?.status||'draft';f.title.value=row?.title||'';f.description.value=row?.description||'';f.price.value=(row?.price_cents||0)/100;f.cover.value=p.cover||'';f.color.value=p.color||'g';f.sort_order.value=row?.sort_order??100;f.format.value=p.format||'';f.contents.value=(p.contents||[]).join('\n');f.time.value=p.time||'';f.intro.value=p.intro||'';f.steps.value=(p.steps||[]).map(s=>s[0]+' | '+s[1]).join('\n');f.task.value=p.task||'';f.meta.value=p.meta||'';f.modules.value=(p.modules||[]).join('\n');text('#editorTitle',row?'Edit content':'New content');stateLabel(f.status.value);msg('#message','');$('#fileInput').value='';text('#fileInfo','');$('#filePreview').hidden=true;list();if(row?.kind==='product')loadFile(row.id,epoch);refreshLessonEditor(row,epoch)}
 async function loadFile(id,e){try{let rows=await WWS.request('/rest/v1/wws_product_files?product_id=eq.'+encodeURIComponent(id)+'&select=product_id,object_path,filename,size_bytes',{token});if(e!==epoch)return;fileRow=rows[0]||null;text('#fileInfo',fileRow?fileRow.filename+' • '+(fileRow.size_bytes/1048576).toFixed(2)+' MB':'No file attached.');$('#filePreview').hidden=!fileRow}catch(err){if(e===epoch)msg('#message',err.message)}}
 async function refresh(){items=await WWS.records(token);list()}
 function buttonBusy(b,working){b.disabled=working}
@@ -30,5 +30,58 @@ $('#cancelRecovery').onclick=()=>returnToLogin();
 $('#recoverRequestForm').onsubmit=async e=>{e.preventDefault();const b=e.currentTarget.querySelector('button');buttonBusy(b,true);msg('#recoverMsg','');try{const email=e.currentTarget.elements.email.value.trim();const redirect=location.origin+'/admin';await WWS.request('/auth/v1/recover?redirect_to='+encodeURIComponent(redirect),{method:'POST',body:{email}});msg('#recoverMsg','If the account is eligible, a recovery link will be sent. Check your inbox and spam folder.') }catch(err){msg('#recoverMsg','Could not send a reset link. Please try again in a few minutes.')}finally{buttonBusy(b,false)}};
 $('#recoverPasswordForm').onsubmit=async e=>{e.preventDefault();const b=e.currentTarget.querySelector('button'),fields=e.currentTarget.elements;msg('#passwordMsg','');if(fields.password.value!==fields.confirmation.value)return msg('#passwordMsg','The two passwords must match.');if(!recoveryToken)return msg('#passwordMsg','The recovery link is no longer valid. Request a new one.');buttonBusy(b,true);try{await WWS.request('/auth/v1/user',{token:recoveryToken,method:'PUT',body:{password:fields.password.value}});try{await WWS.request('/auth/v1/logout',{token:recoveryToken,method:'POST'})}catch{}sessionStorage.removeItem('wws_admin_session');returnToLogin('Password updated. Sign in using your new password.')}catch(err){msg('#passwordMsg',err.message||'Password reset failed.')}finally{buttonBusy(b,false)}};
 async function startAdmin(){if(!WWS.configured){screen('setup');return}const params=new URLSearchParams(location.hash.slice(1));const type=params.get('type');const access=params.get('access_token');const error=params.get('error');if(location.hash&&(access||error||type==='recovery'))history.replaceState(null,'',location.pathname+location.search);if(type==='recovery'&&access){sessionStorage.removeItem('wws_admin_session');try{await WWS.request('/auth/v1/user',{token:access});const allowed=await WWS.request('/rest/v1/rpc/is_wws_admin',{token:access,method:'POST',body:{}});if(allowed!==true)throw new Error('This account is not an administrator.');recoveryToken=access;screen('recoverPassword');return}catch{screen('login');msg('#loginMsg','The recovery link is invalid or expired. Request a new link.');return}}screen('login');if(error){msg('#loginMsg','The recovery link is invalid or expired. Request a new link.');return}let prior=sessionStorage.getItem('wws_admin_session');if(prior)validateAndEnter(prior)}
+const lessonForm = $('#lesson-form');
+const lessonSelect = $('#edit-lesson');
+let editLessons = [];
+
+function fillLesson(index) {
+  const lesson = editLessons[index];
+  const fields = lessonForm.elements;
+  fields.position.value = lesson?.position ?? (Math.max(0,...editLessons.map(item=>item.position))+1);
+  fields.title.value = lesson?.title || '';
+  fields.body.value = lesson?.body || '';
+  fields.worksheet.value = lesson?.worksheet || '';
+  fields.published.value = String(lesson?.published ?? false);
+}
+
+async function refreshLessonEditor(row, editingEpoch, keepId) {
+  $('#lesson-editor').hidden = row?.kind !== 'course';
+  if(row?.kind !== 'course') return;
+  lessonForm.hidden = true;
+  msg('#lesson-status','');
+  try {
+    const rows = await WWS.request('/rest/v1/wws_lessons?select=id,position,title,body,worksheet,published&order=position&course_id=eq.'+encodeURIComponent(row.id),{token});
+    if(editingEpoch!==epoch)return;
+    editLessons=rows;
+    lessonSelect.replaceChildren(new Option('Add a new lesson',''), ...rows.map((item,index)=>new Option(item.position+'. '+item.title+(item.published?'':' (draft)'),index)));
+    const keepIndex=keepId ? rows.findIndex(item=>item.id===keepId) : 0;
+    lessonSelect.value=rows.length&&keepIndex>=0?String(keepIndex):'';
+    fillLesson(lessonSelect.value);
+    lessonForm.hidden=false;
+  } catch(error) {
+    if(editingEpoch!==epoch)return;
+    lessonSelect.replaceChildren(new Option('Lesson editor unavailable',''));
+    lessonForm.hidden=false;
+    msg('#lesson-status','Lesson storage is unavailable. '+error.message);
+  }
+}
+
+lessonSelect.onchange = () => { fillLesson(lessonSelect.value); msg('#lesson-status',''); };
+lessonForm.onsubmit = async event => {
+  event.preventDefault();
+  if(selected?.kind!=='course')return;
+  const editingEpoch=epoch, row=selected, fields=lessonForm.elements, old=editLessons[lessonSelect.value];
+  const button=lessonForm.querySelector('button');
+  button.disabled=true;
+  try {
+    const body={position:Number(fields.position.value),title:fields.title.value.trim(),body:fields.body.value.trim(),worksheet:fields.worksheet.value.trim(),published:fields.published.value==='true'};
+    if(!body.title||!body.body)throw Error('Enter a title and lesson text.');
+    const path='/rest/v1/wws_lessons'+(old?'?id=eq.'+old.id+'&course_id=eq.'+row.id:'');
+    const saved=await WWS.request(path,{token,method:old?'PATCH':'POST',headers:{Prefer:'return=representation'},body:old?body:{...body,course_id:row.id}});
+    if(editingEpoch===epoch){await refreshLessonEditor(row,editingEpoch,saved[0]?.id);if(editingEpoch===epoch)msg('#lesson-status','Lesson saved.');}
+  } catch(error) { if(editingEpoch===epoch)msg('#lesson-status',error.message); }
+  finally { button.disabled=false; }
+};
+
 startAdmin();
 
