@@ -25,14 +25,117 @@ async function stripe(c,path,form){return call('https://api.stripe.com/v1'+path,
 async function admin(c,req){const token=req.headers.get('Authorization')?.match(/^Bearer (.+)$/)?.[1];if(!token||!env().SUPABASE_PUBLISHABLE_KEY)return false;try{return await db(c,'/rest/v1/rpc/is_wws_admin',{method:'POST',body:{},token})===true}catch{return false}}
 async function getOrder(c,id){if(!uuid.test(id||''))fail(404,'Order not found.');const rows=await db(c,'/rest/v1/wws_orders?id=eq.'+id+'&select=*');if(!rows?.length||rows[0].mode!==c.mode)fail(404,'Order not found.');return rows[0];}
 async function products(c,ids){const query='&id=in.('+ids.join(',')+')';const [rows,files]=await Promise.all([db(c,'/rest/v1/wws_content?select=id,title,price_cents&kind=eq.product&status=eq.published'+query),db(c,'/rest/v1/wws_product_files?select=product_id,object_path,filename&product_id=in.('+ids.join(',')+')')]);return ids.map(id=>{const p=rows.find(r=>r.id===id),f=files.find(r=>r.product_id===id);if(!p||!f||!f.object_path.startsWith(id+'/')||!Number.isInteger(p.price_cents)||p.price_cents<50)fail(409,'One or more items are not yet available for purchase. Please remove unavailable items.');return {id,title:p.title,price_cents:p.price_cents,path:f.object_path,filename:f.filename};});}
+const lessonsTable = '/rest/v1/wws_lessons';
+const accessTable = '/rest/v1/wws_course_access';
+const progressTable = '/rest/v1/wws_lesson_progress';
+const courseSalesEnabled = c => c.mode === 'test' || env().WWS_COURSE_CHECKOUT_LIVE === 'true';
+
+async function saleCourses(c) {
+  const list = await db(c, '/rest/v1/wws_content?select=id,title,price_cents,payload&kind=eq.course&status=eq.published&price_cents=gte.50');
+  if (!list.length) return [];
+  const lessons = await db(c, lessonsTable + '?select=course_id,position&published=eq.true&course_id=in.(' + list.map(course => course.id).join(',') + ')');
+  return list.filter(course => {
+    const modules = course.payload?.modules;
+    return Array.isArray(modules) && modules.length > 0 &&
+      lessons.filter(lesson => lesson.course_id === course.id).length === modules.length &&
+      modules.every((_, index) => lessons.some(lesson => lesson.course_id === course.id && lesson.position === index + 1));
+  });
+}
+
+async function courseItem(c, id) {
+  if (!courseSalesEnabled(c)) fail(409, 'Course enrollment has not opened.');
+  const course = (await saleCourses(c)).find(item => item.id === id);
+  if (!course) fail(409, 'This course is not ready for enrollment.');
+  return { id: course.id, title: course.title, price_cents: course.price_cents, kind: 'course' };
+}
+
+async function grantCourseAccess(c, order, session) {
+  const courses = order.items.filter(item => item.kind === 'course');
+  if (!courses.length) return;
+  const email = String(session.customer_details?.email || '').trim().toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) {
+    fail(502, 'Course enrollment needs the email used at checkout. Contact support for help.');
+  }
+  await db(c, accessTable + '?on_conflict=order_id,course_id', {
+    method: 'POST', prefer: 'resolution=ignore-duplicates,return=minimal',
+    body: courses.map(course => ({ order_id: order.id, course_id: course.id, buyer_email: email, mode: c.mode })),
+  });
+}
+
+async function verifiedStudent(c, req) {
+  const auth = req.headers.get('Authorization');
+  const key = env().SUPABASE_PUBLISHABLE_KEY;
+  if (!key || !auth?.startsWith('Bearer ')) fail(401, 'Sign in to open your courses.');
+  const result = await fetch(c.base + '/auth/v1/user', {
+    headers: { apikey: key, Authorization: auth },
+    cache: 'no-store', signal: AbortSignal.timeout(12000),
+  });
+  if (result.status === 401 || result.status === 403) fail(401, 'Your sign-in expired. Sign in again.');
+  if (!result.ok) fail(502, 'We could not verify your sign-in. Please retry.');
+  const user = await result.json();
+  if (!uuid.test(user.id || '') || !user.email_confirmed_at || !user.email) {
+    fail(403, 'Confirm your email to open your courses.');
+  }
+  return { id: user.id, email: user.email.trim().toLowerCase() };
+}
+
+async function studentOrders(c, student) {
+  // Claim unclaimed purchases only. An order claimed by a verified account is never reassigned.
+  await db(c, accessTable + '?mode=eq.' + c.mode + '&student_id=is.null&buyer_email=eq.' + encodeURIComponent(JSON.stringify(student.email)), {
+    method: 'PATCH', body: { student_id: student.id }, prefer: 'return=minimal',
+  });
+  return db(c, accessTable + '?select=order_id,course_id&student_id=eq.' + student.id + '&mode=eq.' + c.mode);
+}
+
+async function hasPaidCourse(c, grants, courseId) {
+  for (const grant of grants.filter(row => row.course_id === courseId)) {
+    try {
+      const order = await getOrder(c, grant.order_id);
+      if (order.items.some(item => item.kind === 'course' && item.id === courseId) &&
+          await paidSession(c, order, order.stripe_session_id)) return true;
+    } catch (error) {
+      if (error.status !== 403 && error.status !== 404) throw error;
+    }
+  }
+  return false;
+}
+
+async function learn(c, req, action) {
+  const student = await verifiedStudent(c, req);
+  const grants = await studentOrders(c, student);
+  if (action === 'library') {
+    const ids = [...new Set(grants.map(row => row.course_id))];
+    if (!ids.length) return response({ courses: [] });
+    const courses = await db(c, '/rest/v1/wws_content?select=id,title,description&kind=eq.course&id=in.(' + ids.join(',') + ')');
+    return response({ courses });
+  }
+  const input = await req.json().catch(() => null);
+  if (!uuid.test(input?.course || '')) fail(400, 'Choose a course.');
+  const course = input.course;
+  if (!await hasPaidCourse(c, grants, course)) fail(403, 'This course is not available to your account.');
+  const lessons = await db(c, lessonsTable + '?select=id,position,title,body,worksheet&published=eq.true&order=position&course_id=eq.' + course);
+  if (action === 'progress') {
+    const lesson = lessons.find(row => row.id === input.lesson);
+    if (!lesson) fail(404, 'Lesson not found.');
+    await db(c, progressTable + '?on_conflict=student_id,mode,lesson_id', {
+      method: 'POST', prefer: 'resolution=ignore-duplicates,return=minimal',
+      body: { student_id: student.id, course_id: course, lesson_id: lesson.id, mode: c.mode },
+    });
+    return response({ complete: true });
+  }
+  const completed = await db(c, progressTable + '?select=lesson_id&student_id=eq.' + student.id + '&mode=eq.' + c.mode + '&course_id=eq.' + course);
+  return response({ lessons, completed: completed.map(row => row.lesson_id) });
+}
 async function checkout(c,req){
  if(c.mode==='test'&&!await admin(c,req))fail(403,'Test checkout is available to administrators only.');
  const body=await req.json().catch(()=>null),ids=body?.ids;
  if(body?.acceptedTerms!=='2026-12-14')fail(400,'Please review and accept the checkout policies first.');
  if(!Array.isArray(ids)||ids.length<1||ids.length>10||ids.some(id=>typeof id!=='string'||!uuid.test(id))||new Set(ids).size!==ids.length)fail(400,'Invalid shopping bag.');
- const items=await products(c,ids),amount=items.reduce((s,p)=>s+p.price_cents,0),id=randomUUID(),receipt=randomBytes(32).toString('hex');
+ if (body.kind !== undefined && (body.kind !== 'course' || ids.length !== 1)) fail(400,'Select one course to enroll.');
+ const items=body.kind==='course'?[await courseItem(c,ids[0])]:await products(c,ids);
+ const amount=items.reduce((s,p)=>s+p.price_cents,0),id=randomUUID(),receipt=randomBytes(32).toString('hex');
  await db(c,'/rest/v1/wws_orders',{method:'POST',body:{id,receipt_hash:sha(receipt),mode:c.mode,amount_cents:amount,items},prefer:'return=minimal'});
- const form=new URLSearchParams({mode:'payment', 'allowed_payment_method_types[0]':'card', 'managed_payments[enabled]':'false', 'metadata[wws_order_id]':id,'metadata[terms_version]':'2026-12-14',success_url:c.site+'/purchase?order='+id+'&session_id={CHECKOUT_SESSION_ID}#receipt='+receipt,cancel_url:c.site+'/#shop'});
+ const form=new URLSearchParams({mode:'payment', 'allowed_payment_method_types[0]':'card', 'managed_payments[enabled]':'false', 'metadata[wws_order_id]':id,'metadata[terms_version]':'2026-12-14',success_url:c.site+'/purchase?order='+id+'&session_id={CHECKOUT_SESSION_ID}#receipt='+receipt,cancel_url:c.site+(body.kind==='course'?'/#courses':'/#shop')});
  items.forEach((p,i)=>{const pre='line_items['+i+']';form.set(pre+'[quantity]','1');form.set(pre+'[price_data][currency]','usd');form.set(pre+'[price_data][unit_amount]',String(p.price_cents));form.set(pre+'[price_data][product_data][name]',p.title);});
  const session=await stripe(c,'/checkout/sessions',form);
  if(session.livemode!==(c.mode==='live')||!session.url?.startsWith('https://checkout.stripe.com/'))fail(502,'Unexpected checkout response.');
@@ -47,16 +150,28 @@ async function paidSession(c,o,id){
  const pi=s.payment_intent,charge=pi?.latest_charge;
  if(pi?.status!=='succeeded'||!charge||charge.refunded||charge.amount_refunded>0||charge.disputed)fail(403,'This purchase is no longer eligible for download.');
  if(o.status!=='paid')await db(c,'/rest/v1/wws_orders?id=eq.'+o.id+'&status=eq.pending',{method:'PATCH',body:{status:'paid',paid_at:new Date().toISOString()},prefer:'return=minimal'});
- return true;
+ return s;
 }
 async function receipt(c,req){
  const b=await req.json().catch(()=>null);if(!b||typeof b.receipt!=='string'||!/^[0-9a-f]{64}$/.test(b.receipt))fail(403,'Invalid purchase reference.');
  const o=await getOrder(c,b.order);if(!equal(sha(b.receipt),o.receipt_hash))fail(403,'Invalid purchase reference.');
- if(!await paidSession(c,o,b.session))return response({status:'pending'});
- if(b.item){const p=o.items.find(x=>x.id===b.item);if(!p)fail(404,'File not found.');const signed=await db(c,'/storage/v1/object/sign/wws-private/'+p.path.split('/').map(encodeURIComponent).join('/'),{method:'POST',body:{expiresIn:60}});if(typeof signed?.signedURL!=='string'||!signed.signedURL.startsWith('/object/sign/wws-private/'))fail(502,'Unable to prepare your download.');const url=new URL(c.base+'/storage/v1'+signed.signedURL);url.searchParams.set('download',p.filename);return response({url:url.href});}
- return response({status:'paid',mode:o.mode,amount:o.amount_cents,items:o.items.map(({id,title,filename})=>({id,title,filename}))});
+ const session=await paidSession(c,o,b.session);
+ if(!session)return response({status:'pending'});
+ if(b.item){const p=o.items.find(x=>x.id===b.item&&x.kind!=='course');if(!p)fail(404,'File not found.');const signed=await db(c,'/storage/v1/object/sign/wws-private/'+p.path.split('/').map(encodeURIComponent).join('/'),{method:'POST',body:{expiresIn:60}});if(typeof signed?.signedURL!=='string'||!signed.signedURL.startsWith('/object/sign/wws-private/'))fail(502,'Unable to prepare your download.');const url=new URL(c.base+'/storage/v1'+signed.signedURL);url.searchParams.set('download',p.filename);return response({url:url.href});}
+ await grantCourseAccess(c,o,session);
+ return response({status:'paid',mode:o.mode,amount:o.amount_cents,items:o.items.map(({id,title,filename,kind})=>({id,title,filename,kind}))});
 }
 function verifiedEvent(c,raw,header){const parts=(header||'').split(','),t=parts.find(x=>x.startsWith('t='))?.slice(2);if(!/^\d+$/.test(t||'')||Math.abs(Date.now()/1000-Number(t))>300)fail(400,'Invalid webhook.');const sig=createHmac('sha256',c.webhook).update(t+'.').update(raw).digest('hex');if(!parts.filter(x=>x.startsWith('v1=')).some(x=>equal(x.slice(3),sig)))fail(400,'Invalid webhook.');try{return JSON.parse(raw)}catch{fail(400,'Invalid webhook.')}}
-async function webhook(c,req){const event=verifiedEvent(c,await req.text(),req.headers.get('stripe-signature'));if(['checkout.session.completed','checkout.session.async_payment_succeeded'].includes(event.type)){const s=event.data?.object,id=s?.metadata?.wws_order_id;if(id&&uuid.test(id)){const o=await getOrder(c,id);if(!o.stripe_session_id)fail(503,'Order still initializing.');await paidSession(c,o,s.id);}}return response({received:true});}
-export async function GET(req){const c=config();if(!c)return response({mode:'disabled'});const testAllowed=c.mode==='test'&&await admin(c,req);return response({mode:c.mode==='live'?'live':testAllowed?'test':'disabled'});}
-export async function POST(req){try{const c=config();if(!c)fail(503,'Checkout has not been configured.');const action=new URL(req.url).searchParams.get('action');if(action==='webhook')return await webhook(c,req);if(req.headers.get('origin')!==c.site)fail(403,'Invalid request origin.');if(action==='checkout')return await checkout(c,req);if(action==='receipt')return await receipt(c,req);fail(404,'Unknown action.');}catch(e){if(!e.status)console.error('Commerce request failed',e.name);return response({error:e.status?e.message:'Something went wrong. Please try again.'},e.status||500);}}
+async function webhook(c,req){const event=verifiedEvent(c,await req.text(),req.headers.get('stripe-signature'));if(['checkout.session.completed','checkout.session.async_payment_succeeded'].includes(event.type)){const s=event.data?.object,id=s?.metadata?.wws_order_id;if(id&&uuid.test(id)){const o=await getOrder(c,id);if(!o.stripe_session_id)fail(503,'Order still initializing.');const verified=await paidSession(c,o,s.id);if(verified)await grantCourseAccess(c,o,verified);}}return response({received:true});}
+export async function GET(req){
+ const c=config();if(!c)return response({mode:'disabled'});
+ const testAllowed=c.mode==='test'&&await admin(c,req);
+ const mode=c.mode==='live'?'live':testAllowed?'test':'disabled';
+ let courseIds=[];
+ if(mode!=='disabled'&&courseSalesEnabled(c)) {
+   try { courseIds=(await saleCourses(c)).map(course=>course.id); }
+   catch { /* Document checkout remains available if learning tables are not deployed. */ }
+ }
+ return response({mode,courseIds});
+}
+export async function POST(req){try{const c=config();if(!c)fail(503,'Checkout has not been configured.');const action=new URL(req.url).searchParams.get('action');if(action==='webhook')return await webhook(c,req);if(req.headers.get('origin')!==c.site)fail(403,'Invalid request origin.');if(action==='checkout')return await checkout(c,req);if(action==='receipt')return await receipt(c,req);if(['library','course','progress'].includes(action))return await learn(c,req,action);fail(404,'Unknown action.');}catch(e){if(!e.status)console.error('Commerce request failed',e.name);return response({error:e.status?e.message:'Something went wrong. Please try again.'},e.status||500);}}
