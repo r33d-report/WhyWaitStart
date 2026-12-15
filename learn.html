@@ -35,7 +35,7 @@
         <input id="student-email" name="email" type="email" autocomplete="email" maxlength="254" required>
         <button class="btn dark" type="submit">Send sign-in link</button>
       </form>
-      <p class="learning-note">Open the link in this browser. For purchase or sign-in help, <a href="mailto:support@whywaitstart.com">contact support</a>.</p>
+      <p class="learning-note">Open the newest link within 15 minutes on this device in the browser where you requested it. If your email app opens another browser, copy the link into this one. For purchase or sign-in help, <a href="mailto:support@whywaitstart.com">contact support</a>.</p>
     </section>
     <section id="student-library" hidden>
       <span class="kicker">THE LEARNING STUDIO</span>
@@ -59,8 +59,9 @@
           <p class="kicker" id="lesson-position"></p>
           <h2 id="lesson-title" tabindex="-1"></h2>
           <div id="lesson-body"></div>
+          <p id="worksheet-note" class="learning-note" hidden>Save the worksheet on your device and open it in a text editor. Marking a lesson complete saves your progress only. Save your answers in your own copy.</p>
           <div class="lesson-controls">
-            <button type="button" class="btn outline" id="save-worksheet" hidden>Download worksheet</button>
+            <button type="button" class="btn outline" id="save-worksheet" hidden>Download worksheet (.txt)</button>
             <button type="button" class="btn dark" id="complete-lesson">Mark complete &amp; continue</button>
           </div>
         </article>

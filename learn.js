@@ -152,7 +152,7 @@ async function openCourse(course) {
   view('player');
   const next = lessons.findIndex(lesson => !completed.has(lesson.id));
   showLesson(next === -1 ? 0 : next);
-  $('#course-title').focus();
+  $(matchMedia('(max-width:700px)').matches ? '#lesson-title' : '#course-title').focus();
   status();
 }
 
@@ -176,7 +176,7 @@ function showLesson(index) {
   $('#lesson-position').textContent = 'MODULE ' + lesson.position;
   $('#lesson-title').textContent = lesson.title;
   $('#lesson-body').replaceChildren(...lesson.body.split(/\n\s*\n/).map(paragraph => element('p',paragraph)));
-  $('#save-worksheet').hidden = !lesson.worksheet;
+  $('#worksheet-note').hidden = $('#save-worksheet').hidden = !lesson.worksheet;
   const button = $('#complete-lesson');
   button.disabled = completed.has(lesson.id);
   button.textContent = button.disabled ? 'Lesson complete' : 'Mark complete & continue';
@@ -189,7 +189,7 @@ $('#student-sign-in').onsubmit = async event => {
   status('Sending your sign-in link…');
   try {
     await requestLink($('#student-email').value.trim());
-    status('Check your inbox for the sign-in link. Open it in this browser.');
+    status('Check your inbox for the sign-in link. Open the newest link in this browser within 15 minutes.');
   } catch (error) {
     status(error.status === 429 ? 'Too many sign-in requests. Wait before trying again.' : 'Could not send a sign-in link. Please try again or contact support.');
   } finally { button.disabled = false; }
@@ -208,11 +208,13 @@ $('#back-to-courses').onclick = () => showLibrary().catch(error => status(error.
 $('#save-worksheet').onclick = () => {
   const lesson = lessons[selection];
   if (!lesson?.worksheet) return;
-  const url = URL.createObjectURL(new Blob([lesson.title + '\n\n' + lesson.worksheet], {type:'text/plain'}));
+  const url = URL.createObjectURL(new Blob([lesson.worksheet.startsWith('From Idea to Launch | Module ') ? lesson.worksheet : lesson.title + '\n\n' + lesson.worksheet], {type:'text/plain;charset=utf-8'}));
   const link = document.createElement('a');
   link.href = url;
   link.download = 'why-wait-start-module-' + lesson.position + '-worksheet.txt';
+  document.body.append(link);
   link.click();
+  link.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 };
 

@@ -36,7 +36,7 @@ function showCourse(index){
   const eligible=courseIds.has(course.id);
   const outline='<h2>'+course.title+'</h2><p>'+course.desc+'</p><h3>Curriculum</h3><ol>'+course.modules.map(module=>'<li>'+module+'</li>').join('')+'</ol>';
   const planned='<div class="notice"><b>Proposed one-time price: $'+course.price.toFixed(2)+'</b><br>Enrollment has not opened.</div>';
-  const confirm='<p><b>One-time price: $'+course.price.toFixed(2)+'</b></p><p>Use the email you want to sign in with. After payment, open My Courses with that email.</p>'+policyCheckbox()+'<button type="button" class="btn dark" data-enroll="'+index+'">'+(commerceMode==='test'?'Test course checkout':'Enroll and pay')+'</button><p id="checkoutMessage" role="status" class="meta"></p>';
+  const confirm='<p><b>One-time price: $'+course.price.toFixed(2)+'</b></p><p>'+(course.id==='00000000-0000-4000-8000-000000000007'?'Includes six written lessons and six downloadable text worksheets. The Word and Excel bundle is sold separately.</p><p>':'')+'Use an email you can open on this device. After payment, select My Courses and enter your checkout email.</p>'+policyCheckbox()+'<button type="button" class="btn dark" data-enroll="'+index+'">'+(commerceMode==='test'?'Test course checkout':'Enroll and pay')+'</button><p id="checkoutMessage" role="status" class="meta"></p>';
   show(eligible?'COURSE ENROLLMENT':'COURSE PREVIEW',outline+(eligible?confirm:planned));
 }
 let commerceMode='disabled';
