@@ -177,6 +177,12 @@ function showLesson(index) {
   $('#lesson-title').textContent = lesson.title;
   $('#lesson-body').replaceChildren(...lesson.body.split(/\n\s*\n/).map(paragraph => element('p',paragraph)));
   $('#worksheet-note').hidden = $('#save-worksheet').hidden = !lesson.worksheet;
+  const format = lesson.file?.endsWith('.xlsx') ? 'Excel' : lesson.file ? 'fillable PDF' : 'text';
+  $('#save-worksheet').textContent = 'Download worksheet (' + format + ')';
+  $('#worksheet-note').textContent = (format === 'Excel'
+    ? 'Open the workbook in Excel and enter your figures in the lime cells.'
+    : lesson.file ? 'Open the PDF in a reader that supports fillable forms.' : 'Open the worksheet in a text editor.')
+    + ' Save a copy on your device. Course progress does not save your answers.';
   const button = $('#complete-lesson');
   button.disabled = completed.has(lesson.id);
   button.textContent = button.disabled ? 'Lesson complete' : 'Mark complete & continue';
@@ -205,9 +211,28 @@ $('#sign-out').onclick = async () => {
 };
 
 $('#back-to-courses').onclick = () => showLibrary().catch(error => status(error.message));
-$('#save-worksheet').onclick = () => {
+$('#save-worksheet').onclick = async event => {
   const lesson = lessons[selection];
   if (!lesson?.worksheet) return;
+  if (lesson.file) {
+    const button = event.currentTarget;
+    button.disabled = true;
+    status();
+    try {
+      const {url} = await requestLearning('worksheet', {course:currentCourse.id, lesson:lesson.id});
+      const target = new URL(url);
+      if (target.origin !== new URL(window.WWS_BACKEND.url).origin ||
+          !target.pathname.startsWith('/storage/v1/object/sign/wws-private/')) {
+        throw Error('Invalid worksheet link.');
+      }
+      if (lessons[selection] === lesson && session) window.location.assign(url);
+    } catch (error) {
+      status(error.message);
+    } finally {
+      button.disabled = false;
+    }
+    return;
+  }
   const url = URL.createObjectURL(new Blob([lesson.worksheet.startsWith('From Idea to Launch | Module ') ? lesson.worksheet : lesson.title + '\n\n' + lesson.worksheet], {type:'text/plain;charset=utf-8'}));
   const link = document.createElement('a');
   link.href = url;

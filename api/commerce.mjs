@@ -100,6 +100,12 @@ async function hasPaidCourse(c, grants, courseId) {
   return false;
 }
 
+function worksheetFile(course, lesson) {
+  if (course !== '00000000-0000-4000-8000-000000000007' ||
+      !lesson?.worksheet || ![1,2,3,4,5,6].includes(lesson.position)) return null;
+  return lesson.position === 5 ? 'module-5-budget.xlsx' : 'module-' + lesson.position + '.pdf';
+}
+
 async function learn(c, req, action) {
   const student = await verifiedStudent(c, req);
   const grants = await studentOrders(c, student);
@@ -114,6 +120,20 @@ async function learn(c, req, action) {
   const course = input.course;
   if (!await hasPaidCourse(c, grants, course)) fail(403, 'This course is not available to your account.');
   const lessons = await db(c, lessonsTable + '?select=id,position,title,body,worksheet&published=eq.true&order=position&course_id=eq.' + course);
+  if (action === 'worksheet') {
+    const filename = worksheetFile(course, lessons.find(row => row.id === input.lesson));
+    if (!filename) fail(404, 'Worksheet not found.');
+    const path = course + '/worksheets-v1/' + filename;
+    const signed = await db(c, '/storage/v1/object/sign/wws-private/' + path, {
+      method:'POST', body:{expiresIn:60},
+    });
+    if (!signed?.signedURL?.startsWith('/object/sign/wws-private/' + path + '?')) {
+      fail(502, 'Unable to prepare your worksheet.');
+    }
+    const url = new URL(c.base + '/storage/v1' + signed.signedURL);
+    url.searchParams.set('download', 'Why-Wait-Start-' + filename);
+    return response({url:url.href});
+  }
   if (action === 'progress') {
     const lesson = lessons.find(row => row.id === input.lesson);
     if (!lesson) fail(404, 'Lesson not found.');
@@ -124,7 +144,10 @@ async function learn(c, req, action) {
     return response({ complete: true });
   }
   const completed = await db(c, progressTable + '?select=lesson_id&student_id=eq.' + student.id + '&mode=eq.' + c.mode + '&course_id=eq.' + course);
-  return response({ lessons, completed: completed.map(row => row.lesson_id) });
+  return response({
+    lessons: lessons.map(row => ({...row, file:worksheetFile(course, row)})),
+    completed: completed.map(row => row.lesson_id),
+  });
 }
 async function checkout(c,req){
  if(c.mode==='test'&&!await admin(c,req))fail(403,'Test checkout is available to administrators only.');
@@ -174,4 +197,4 @@ export async function GET(req){
  }
  return response({mode,courseIds});
 }
-export async function POST(req){try{const c=config();if(!c)fail(503,'Checkout has not been configured.');const action=new URL(req.url).searchParams.get('action');if(action==='webhook')return await webhook(c,req);if(req.headers.get('origin')!==c.site)fail(403,'Invalid request origin.');if(action==='checkout')return await checkout(c,req);if(action==='receipt')return await receipt(c,req);if(['library','course','progress'].includes(action))return await learn(c,req,action);fail(404,'Unknown action.');}catch(e){if(!e.status)console.error('Commerce request failed',e.name);return response({error:e.status?e.message:'Something went wrong. Please try again.'},e.status||500);}}
+export async function POST(req){try{const c=config();if(!c)fail(503,'Checkout has not been configured.');const action=new URL(req.url).searchParams.get('action');if(action==='webhook')return await webhook(c,req);if(req.headers.get('origin')!==c.site)fail(403,'Invalid request origin.');if(action==='checkout')return await checkout(c,req);if(action==='receipt')return await receipt(c,req);if(['library','course','progress','worksheet'].includes(action))return await learn(c,req,action);fail(404,'Unknown action.');}catch(e){if(!e.status)console.error('Commerce request failed',e.name);return response({error:e.status?e.message:'Something went wrong. Please try again.'},e.status||500);}}
