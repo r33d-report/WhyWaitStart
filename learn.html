@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="referrer" content="no-referrer">
   <meta name="robots" content="noindex, nofollow">
-  <title>My Courses | Why Wait Start</title>
+  <title>My Purchases | Why Wait Start</title>
   <link rel="icon" href="/favicon.svg">
   <link rel="stylesheet" href="/style.css">
   <link rel="stylesheet" href="/learn.css">
@@ -28,8 +28,8 @@
     <p id="learning-status" role="status" aria-live="polite">Loading your Learning Studio…</p>
     <section class="learning-signin" id="sign-in-panel" hidden>
       <span class="kicker">THE LEARNING STUDIO</span>
-      <h1>My Courses</h1>
-      <p>Enter the email you used at checkout. We’ll send a secure sign-in link to your inbox.</p>
+      <h1>My Purchases</h1>
+      <p>Access your documents and courses. Enter the email you used at checkout. We’ll send a secure sign-in link to your inbox.</p>
       <form id="student-sign-in">
         <label for="student-email">Email address</label>
         <input id="student-email" name="email" type="email" autocomplete="email" maxlength="254" required>
@@ -39,12 +39,15 @@
     </section>
     <section id="student-library" hidden>
       <span class="kicker">THE LEARNING STUDIO</span>
-      <h1>My Courses</h1>
-      <p>Pick a course to start or pick up where you left off.</p>
+      <h1>My Purchases</h1>
+      <h2>Documents</h2>
+      <p id="file-status" role="status"></p>
+      <div class="learning-courses" id="student-files"></div>
+      <h2>Courses</h2>
       <div class="learning-courses" id="student-courses"></div>
     </section>
     <section id="student-player" hidden>
-      <button type="button" class="textlink" id="back-to-courses">← My Courses</button>
+      <button type="button" class="textlink" id="back-to-courses">← My Purchases</button>
       <h1 id="course-title" tabindex="-1"></h1>
       <div class="course-progress">
         <label id="progress-label" for="progress-meter"></label>

@@ -36,6 +36,8 @@ function saveSession(data) {
 
 function resetSession() {
   viewId++;
+  $('#student-files').replaceChildren();
+  $('#student-courses').replaceChildren();
   sessionStorage.removeItem(sessionKey);
   session = null;
   view('signin');
@@ -84,7 +86,7 @@ async function finishSignIn() {
 }
 
 async function requestLearning(action, body = {}) {
-  if (!session) throw Error('Sign in to open your courses.');
+  if (!session) throw Error('Sign in to open your purchases.');
   if (session.expires_at < Date.now() + 30000) {
     try {
       saveSession(await WWS.request('/auth/v1/token?grant_type=refresh_token', {
@@ -113,13 +115,55 @@ function element(tag, text, className) {
   return node;
 }
 
+async function showFiles(loadId) {
+  const note = $('#file-status');
+  const grid = $('#student-files');
+  grid.replaceChildren();
+  note.textContent = 'Finding your documents…';
+  const {files} = await requestLearning('documents');
+  if (loadId !== viewId) return;
+  note.textContent = files.length ? 'Select a document for a fresh download link.' :
+    'No documents found. If you bought a file, check that you signed in with your checkout email or contact support below.';
+  for (const file of files) {
+    const card = element('article', '', 'student-course');
+    const button = element('button', 'Download', 'btn dark');
+    button.type = 'button';
+    button.setAttribute('aria-label', 'Download ' + file.title);
+    const help = element('span', '');
+    help.setAttribute('role','status');
+    button.onclick = async () => {
+      button.disabled = true;
+      help.textContent = 'Preparing download…';
+      try {
+        const {url} = await requestLearning('documents', {order:file.order, item:file.id});
+        if (loadId !== viewId) return;
+        help.textContent = '';
+        location.assign(url);
+      } catch (error) {
+        if (loadId === viewId) help.textContent = error.message;
+        else if (!session) status(error.message);
+      } finally {
+        button.disabled = false;
+      }
+    };
+    card.append(element('h3',file.title), element('p',new Date(file.paid).toLocaleDateString() + ' | ' + file.filename), button, help);
+    grid.append(card);
+  }
+}
+
 async function showLibrary() {
   const loadId = ++viewId;
-  status('Loading your courses…');
-  const data = await requestLearning('library');
-  if (loadId !== viewId) return;
   const grid = $('#student-courses');
   grid.replaceChildren();
+  view('library');
+  status();
+  await showFiles(loadId).catch(error => {
+    if (loadId === viewId) $('#file-status').textContent = error.message;
+    else if (!session) status(error.message);
+  });
+  if (loadId !== viewId) return;
+  const data = await requestLearning('library');
+  if (loadId !== viewId) return;
   if (!data.courses.length) {
     const card = element('article', '', 'student-course');
     const link = element('a', 'Browse courses', 'btn dark');

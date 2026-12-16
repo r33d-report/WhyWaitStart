@@ -1,4 +1,8 @@
 .learning-body{background:var(--paper);min-height:100vh}
+#student-library>h2{margin:32px 0 10px}
+#student-files .student-course{overflow-wrap:anywhere;min-width:0}
+#student-files h3{font-size:23px;line-height:1.2}
+#student-files [role=status]:not(:empty){margin-top:12px}
 .learning-body [hidden]{display:none!important}
 .learning-header{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:14px max(20px,calc((100vw - 1130px)/2));position:static}
 .learning-header nav,.learning-brand,.learning-footer{display:flex;align-items:center;gap:16px}

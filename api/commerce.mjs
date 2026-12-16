@@ -65,7 +65,7 @@ async function grantCourseAccess(c, order, session) {
 async function verifiedStudent(c, req) {
   const auth = req.headers.get('Authorization');
   const key = env().SUPABASE_PUBLISHABLE_KEY;
-  if (!key || !auth?.startsWith('Bearer ')) fail(401, 'Sign in to open your courses.');
+  if (!key || !auth?.startsWith('Bearer ')) fail(401, 'Sign in to open your purchases.');
   const result = await fetch(c.base + '/auth/v1/user', {
     headers: { apikey: key, Authorization: auth },
     cache: 'no-store', signal: AbortSignal.timeout(12000),
@@ -74,7 +74,7 @@ async function verifiedStudent(c, req) {
   if (!result.ok) fail(502, 'We could not verify your sign-in. Please retry.');
   const user = await result.json();
   if (!uuid.test(user.id || '') || !user.email_confirmed_at || !user.email) {
-    fail(403, 'Confirm your email to open your courses.');
+    fail(403, 'Confirm your email to open your purchases.');
   }
   return { id: user.id, email: user.email.trim().toLowerCase() };
 }
@@ -172,15 +172,59 @@ async function paidSession(c,o,id){
  if(s.payment_status!=='paid'||s.status!=='complete')return false;
  const pi=s.payment_intent,charge=pi?.latest_charge;
  if(pi?.status!=='succeeded'||!charge||charge.refunded||charge.amount_refunded>0||charge.disputed)fail(403,'This purchase is no longer eligible for download.');
- if(o.status!=='paid')await db(c,'/rest/v1/wws_orders?id=eq.'+o.id+'&status=eq.pending',{method:'PATCH',body:{status:'paid',paid_at:new Date().toISOString()},prefer:'return=minimal'});
+ const email = s.customer_details?.email?.trim().toLowerCase();
+ const changes = o.status === 'paid' ? {} : {status:'paid', paid_at:new Date().toISOString()};
+ if (email && !o.document_email_hash && o.items.some(item => item.kind !== 'course')) {
+   changes.document_email_hash = sha(email);
+ }
+ if (Object.keys(changes).length) {
+   await db(c,'/rest/v1/wws_orders?id=eq.'+o.id+'&status=eq.'+o.status,
+     {method:'PATCH',body:changes,prefer:'return=minimal'});
+ }
  return s;
+}
+async function documents(c, req) {
+  const buyer = await verifiedStudent(c, req);
+  const body = await req.json().catch(() => null);
+  if (!body || typeof body !== 'object') fail(400, 'Invalid request.');
+  const orders = '/rest/v1/wws_orders?mode=eq.' + c.mode + '&status=eq.paid';
+  const owned = orders + '&document_owner=eq.' + buyer.id;
+  if (body.order || body.item) {
+    if (typeof body.order !== 'string' || typeof body.item !== 'string' ||
+        !uuid.test(body.order) || !uuid.test(body.item)) fail(404, 'File not found.');
+    const [order] = await db(c, owned + '&id=eq.' + body.order + '&select=*');
+    if (!order || order.document_owner !== buyer.id || order.mode !== c.mode ||
+        order.id !== body.order || order.status !== 'paid') fail(404, 'File not found.');
+    if (!await paidSession(c, order, order.stripe_session_id)) fail(403, 'Payment is pending.');
+    return download(c, order, body.item);
+  }
+  // Only the verified account can claim unassigned orders. Never reassign on email change.
+  await db(c, orders + '&document_owner=is.null&document_email_hash=eq.' + sha(buyer.email),
+    {method:'PATCH',body:{document_owner:buyer.id},prefer:'return=minimal'});
+  const rows = await db(c, owned + '&select=id,paid_at,items&order=paid_at.desc');
+  return response({files:rows.flatMap(row => row.items.filter(item => item.kind !== 'course')
+    .map(({id,title,filename}) => ({order:row.id,paid:row.paid_at,id,title,filename})))});
+}
+async function download(c, order, item) {
+  const product = order.items.find(x => x.id === item && x.kind !== 'course');
+  if (!product) fail(404, 'File not found.');
+  const path = product.path.split('/').map(encodeURIComponent).join('/');
+  const signed = await db(c, '/storage/v1/object/sign/wws-private/' + path, {
+    method:'POST', body:{expiresIn:60},
+  });
+  if (typeof signed?.signedURL !== 'string' || !signed.signedURL.startsWith('/object/sign/wws-private/')) {
+    fail(502, 'Unable to prepare your download.');
+  }
+  const url = new URL(c.base + '/storage/v1' + signed.signedURL);
+  url.searchParams.set('download', product.filename);
+  return response({url:url.href});
 }
 async function receipt(c,req){
  const b=await req.json().catch(()=>null);if(!b||typeof b.receipt!=='string'||!/^[0-9a-f]{64}$/.test(b.receipt))fail(403,'Invalid purchase reference.');
  const o=await getOrder(c,b.order);if(!equal(sha(b.receipt),o.receipt_hash))fail(403,'Invalid purchase reference.');
  const session=await paidSession(c,o,b.session);
  if(!session)return response({status:'pending'});
- if(b.item){const p=o.items.find(x=>x.id===b.item&&x.kind!=='course');if(!p)fail(404,'File not found.');const signed=await db(c,'/storage/v1/object/sign/wws-private/'+p.path.split('/').map(encodeURIComponent).join('/'),{method:'POST',body:{expiresIn:60}});if(typeof signed?.signedURL!=='string'||!signed.signedURL.startsWith('/object/sign/wws-private/'))fail(502,'Unable to prepare your download.');const url=new URL(c.base+'/storage/v1'+signed.signedURL);url.searchParams.set('download',p.filename);return response({url:url.href});}
+ if(b.item)return download(c,o,b.item);
  await grantCourseAccess(c,o,session);
  return response({status:'paid',mode:o.mode,amount:o.amount_cents,items:o.items.map(({id,title,filename,kind})=>({id,title,filename,kind}))});
 }
@@ -197,4 +241,4 @@ export async function GET(req){
  }
  return response({mode,courseIds});
 }
-export async function POST(req){try{const c=config();if(!c)fail(503,'Checkout has not been configured.');const action=new URL(req.url).searchParams.get('action');if(action==='webhook')return await webhook(c,req);if(req.headers.get('origin')!==c.site)fail(403,'Invalid request origin.');if(action==='checkout')return await checkout(c,req);if(action==='receipt')return await receipt(c,req);if(['library','course','progress','worksheet'].includes(action))return await learn(c,req,action);fail(404,'Unknown action.');}catch(e){if(!e.status)console.error('Commerce request failed',e.name);return response({error:e.status?e.message:'Something went wrong. Please try again.'},e.status||500);}}
+export async function POST(req){try{const c=config();if(!c)fail(503,'Checkout has not been configured.');const action=new URL(req.url).searchParams.get('action');if(action==='webhook')return await webhook(c,req);if(req.headers.get('origin')!==c.site)fail(403,'Invalid request origin.');if(action==='checkout')return await checkout(c,req);if(action==='documents')return await documents(c,req);if(action==='receipt')return await receipt(c,req);if(['library','course','progress','worksheet'].includes(action))return await learn(c,req,action);fail(404,'Unknown action.');}catch(e){if(!e.status)console.error('Commerce request failed',e.name);return response({error:e.status?e.message:'Something went wrong. Please try again.'},e.status||500);}}
