@@ -122,12 +122,17 @@ async function showFiles(loadId) {
   note.textContent = 'Finding your documents…';
   const {files} = await requestLearning('documents');
   if (loadId !== viewId) return;
-  note.textContent = files.length ? 'Select a document for a fresh download link.' :
-    'No documents found. If you bought a file, check that you signed in with your checkout email or contact support below.';
+  note.textContent = files.some(file => !file.unavailable) ? 'Select a document for a fresh download link.' :
+    files.length ? 'Contact support if you have questions about access.' : 'No documents found. If you bought a file, check that you signed in with your checkout email or contact support below.';
   for (const file of files) {
     const card = element('article', '', 'student-course');
     const button = element('button', 'Download', 'btn dark');
     button.type = 'button';
+    if (file.unavailable) {
+      card.append(element('h3',file.title), element('p',new Date(file.paid).toLocaleDateString()), element('strong',file.unavailable));
+      grid.append(card);
+      continue;
+    }
     button.setAttribute('aria-label', 'Download ' + file.title);
     const help = element('span', '');
     help.setAttribute('role','status');
@@ -173,6 +178,11 @@ async function showLibrary() {
   }
   for (const course of data.courses) {
     const card = element('article', '', 'student-course');
+    if (course.unavailable) {
+      card.append(element('h2',course.title), element('p','Access unavailable. Check your payment or contact support.'));
+      grid.append(card);
+      continue;
+    }
     const button = element('button', 'Open course', 'btn dark');
     button.type = 'button';
     button.onclick = () => openCourse(course).catch(error => status(error.message));

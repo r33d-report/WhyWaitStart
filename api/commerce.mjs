@@ -113,7 +113,9 @@ async function learn(c, req, action) {
     const ids = [...new Set(grants.map(row => row.course_id))];
     if (!ids.length) return response({ courses: [] });
     const courses = await db(c, '/rest/v1/wws_content?select=id,title,description&kind=eq.course&id=in.(' + ids.join(',') + ')');
-    return response({ courses });
+    return response({ courses:await Promise.all(courses.map(async course => ({
+      ...course, unavailable: !await hasPaidCourse(c, grants, course.id)
+    }))) });
   }
   const input = await req.json().catch(() => null);
   if (!uuid.test(input?.course || '')) fail(400, 'Choose a course.');
@@ -152,18 +154,59 @@ async function learn(c, req, action) {
 async function checkout(c,req){
  if(c.mode==='test'&&!await admin(c,req))fail(403,'Test checkout is available to administrators only.');
  const body=await req.json().catch(()=>null),ids=body?.ids;
- if(body?.acceptedTerms!=='2026-12-14')fail(400,'Please review and accept the checkout policies first.');
+ const version='2026-12-15';
+ if(body?.acceptedTerms!==version)fail(400,'Please refresh the page and accept the current checkout policies.');
  if(!Array.isArray(ids)||ids.length<1||ids.length>10||ids.some(id=>typeof id!=='string'||!uuid.test(id))||new Set(ids).size!==ids.length)fail(400,'Invalid shopping bag.');
  if (body.kind !== undefined && (body.kind !== 'course' || ids.length !== 1)) fail(400,'Select one course to enroll.');
  const items=body.kind==='course'?[await courseItem(c,ids[0])]:await products(c,ids);
  const amount=items.reduce((s,p)=>s+p.price_cents,0),id=randomUUID(),receipt=randomBytes(32).toString('hex');
  await db(c,'/rest/v1/wws_orders',{method:'POST',body:{id,receipt_hash:sha(receipt),mode:c.mode,amount_cents:amount,items},prefer:'return=minimal'});
- const form=new URLSearchParams({mode:'payment', 'allowed_payment_method_types[0]':'card', 'managed_payments[enabled]':'false', 'metadata[wws_order_id]':id,'metadata[terms_version]':'2026-12-14',success_url:c.site+'/purchase?order='+id+'&session_id={CHECKOUT_SESSION_ID}#receipt='+receipt,cancel_url:c.site+(body.kind==='course'?'/#courses':'/#shop')});
+ const form=new URLSearchParams({mode:'payment', 'allowed_payment_method_types[0]':'card', 'managed_payments[enabled]':'false', 'metadata[wws_order_id]':id,'metadata[terms_version]':version,success_url:c.site+'/purchase?order='+id+'&session_id={CHECKOUT_SESSION_ID}#receipt='+receipt,cancel_url:c.site+(body.kind==='course'?'/#courses':'/#shop')});
+ form.set('payment_intent_data[metadata][wws_order_id]',id);
+ items.forEach((item,i)=>form.set('payment_intent_data[metadata][wws_item_'+(i+1)+']',
+   item.id+' | '+item.price_cents+' cents | '+item.title.slice(0,180)));
  items.forEach((p,i)=>{const pre='line_items['+i+']';form.set(pre+'[quantity]','1');form.set(pre+'[price_data][currency]','usd');form.set(pre+'[price_data][unit_amount]',String(p.price_cents));form.set(pre+'[price_data][product_data][name]',p.title);});
  const session=await stripe(c,'/checkout/sessions',form);
  if(session.livemode!==(c.mode==='live')||!session.url?.startsWith('https://checkout.stripe.com/'))fail(502,'Unexpected checkout response.');
  await db(c,'/rest/v1/wws_orders?id=eq.'+id,{method:'PATCH',body:{stripe_session_id:session.id},prefer:'return=minimal'});
  return response({url:session.url});
+}
+// Stripe refunds are charge-level. Only apply explicitly allocated successful refunds.
+// Support can set wws_refund_<refund ID> on the payment to comma-separated item UUIDs.
+async function refundAccess(c, order, pi) {
+  const charge = pi.latest_charge;
+  const removed = new Set();
+  const result = {removed, review:false, refunded:0};
+  if (!charge.refunded && !charge.amount_refunded) return result;
+  if (!charge.id) fail(403, 'Payment status could not be verified.');
+  let cursor = '';
+  const seen = new Set();
+  do {
+    const page = await stripe(c, '/refunds?limit=100&charge=' + encodeURIComponent(charge.id) + cursor);
+    if (!Array.isArray(page?.data) || (page.has_more && !page.data.length)) fail(502, 'Refund status unavailable.');
+    for (const r of page.data) {
+      if (r.charge !== charge.id || r.currency !== order.currency || !r.id || seen.has(r.id) ||
+          !Number.isSafeInteger(r.amount) || r.amount <= 0) fail(502, 'Refund verification failed.');
+      seen.add(r.id);
+      if (r.status !== 'succeeded') continue;
+      result.refunded += r.amount;
+      const key = 'wws_refund_' + r.id;
+      const allocation = pi.metadata?.[key] ?? charge.metadata?.[key] ?? r.metadata?.wws_item_ids ?? '';
+      if (allocation === 'credit') continue;
+      const ids = allocation.split(',').map(x => x.trim());
+      const items = ids.map(id => order.items.find(item => item.id === id));
+      if (new Set(ids).size !== ids.length || items.some(item => !item || removed.has(item.id)) ||
+          items.reduce((sum,item) => sum + item.price_cents,0) !== r.amount) {
+        result.review = true;
+        continue;
+      }
+      ids.forEach(id => removed.add(id));
+    }
+    cursor = page.has_more ? '&starting_after=' + encodeURIComponent(page.data.at(-1).id) : '';
+  } while (cursor);
+  if (result.refunded >= order.amount_cents) fail(403, 'This order has been refunded.');
+  if (result.review) console.warn('Review partial refund allocation for order', order.id);
+  return result;
 }
 async function paidSession(c,o,id){
  if(typeof id!=='string'||!/^cs_(test|live)_[A-Za-z0-9_]+$/.test(id)||id!==o.stripe_session_id)fail(403,'Invalid purchase reference.');
@@ -171,7 +214,8 @@ async function paidSession(c,o,id){
  if(s.metadata?.wws_order_id!==o.id||s.mode!=='payment'||s.livemode!==(c.mode==='live')||s.amount_total!==o.amount_cents||s.currency!==o.currency)fail(403,'Purchase could not be verified.');
  if(s.payment_status!=='paid'||s.status!=='complete')return false;
  const pi=s.payment_intent,charge=pi?.latest_charge;
- if(pi?.status!=='succeeded'||!charge||charge.refunded||charge.amount_refunded>0||charge.disputed)fail(403,'This purchase is no longer eligible for download.');
+ if(pi?.status!=='succeeded'||!charge||charge.disputed)fail(403,'This purchase is not currently available. Contact support.');
+ s.access = await refundAccess(c,o,pi);
  const email = s.customer_details?.email?.trim().toLowerCase();
  const changes = o.status === 'paid' ? {} : {status:'paid', paid_at:new Date().toISOString()};
  if (email && !o.document_email_hash && o.items.some(item => item.kind !== 'course')) {
@@ -195,17 +239,35 @@ async function documents(c, req) {
     const [order] = await db(c, owned + '&id=eq.' + body.order + '&select=*');
     if (!order || order.document_owner !== buyer.id || order.mode !== c.mode ||
         order.id !== body.order || order.status !== 'paid') fail(404, 'File not found.');
-    if (!await paidSession(c, order, order.stripe_session_id)) fail(403, 'Payment is pending.');
-    return download(c, order, body.item);
+    const session = await paidSession(c, order, order.stripe_session_id);
+    if (!session) fail(403, 'Payment is pending.');
+    return download(c, order, body.item, session.access);
   }
   // Only the verified account can claim unassigned orders. Never reassign on email change.
   await db(c, orders + '&document_owner=is.null&document_email_hash=eq.' + sha(buyer.email),
     {method:'PATCH',body:{document_owner:buyer.id},prefer:'return=minimal'});
-  const rows = await db(c, owned + '&select=id,paid_at,items&order=paid_at.desc');
-  return response({files:rows.flatMap(row => row.items.filter(item => item.kind !== 'course')
-    .map(({id,title,filename}) => ({order:row.id,paid:row.paid_at,id,title,filename})))});
+  const rows = await db(c, owned + '&select=id,paid_at,items,status,mode,document_email_hash,amount_cents,currency,stripe_session_id&order=paid_at.desc');
+  const files = [];
+  for (let i=0; i<rows.length; i+=4) {
+    const groups = await Promise.all(rows.slice(i,i+4).map(async row => {
+      let session, unavailable;
+      try {
+        session = await paidSession(c,row,row.stripe_session_id);
+        if (!session) unavailable = 'Payment pending';
+      } catch (e) {
+        unavailable = e.status === 403 ? e.message : 'Unable to check access. Try again later.';
+      }
+      return row.items.filter(item => item.kind !== 'course').map(({id,title,filename}) => ({
+        order:row.id,paid:row.paid_at,id,title,filename,
+        unavailable:unavailable || (session.access.removed.has(id) ? 'Refunded' : undefined)
+      }));
+    }));
+    files.push(...groups.flat());
+  }
+  return response({files});
 }
-async function download(c, order, item) {
+async function download(c, order, item, access) {
+  if (access.removed.has(item)) fail(403,'This product has been refunded.');
   const product = order.items.find(x => x.id === item && x.kind !== 'course');
   if (!product) fail(404, 'File not found.');
   const path = product.path.split('/').map(encodeURIComponent).join('/');
@@ -224,9 +286,10 @@ async function receipt(c,req){
  const o=await getOrder(c,b.order);if(!equal(sha(b.receipt),o.receipt_hash))fail(403,'Invalid purchase reference.');
  const session=await paidSession(c,o,b.session);
  if(!session)return response({status:'pending'});
- if(b.item)return download(c,o,b.item);
+ if(b.item)return download(c,o,b.item,session.access);
  await grantCourseAccess(c,o,session);
- return response({status:'paid',mode:o.mode,amount:o.amount_cents,items:o.items.map(({id,title,filename,kind})=>({id,title,filename,kind}))});
+ return response({status:'paid',mode:o.mode,amount:o.amount_cents,refunded:session.access.refunded,
+   items:o.items.map(({id,title,filename,kind})=>({id,title,filename,kind,refunded:session.access.removed.has(id)}))});
 }
 function verifiedEvent(c,raw,header){const parts=(header||'').split(','),t=parts.find(x=>x.startsWith('t='))?.slice(2);if(!/^\d+$/.test(t||'')||Math.abs(Date.now()/1000-Number(t))>300)fail(400,'Invalid webhook.');const sig=createHmac('sha256',c.webhook).update(t+'.').update(raw).digest('hex');if(!parts.filter(x=>x.startsWith('v1=')).some(x=>equal(x.slice(3),sig)))fail(400,'Invalid webhook.');try{return JSON.parse(raw)}catch{fail(400,'Invalid webhook.')}}
 async function webhook(c,req){const event=verifiedEvent(c,await req.text(),req.headers.get('stripe-signature'));if(['checkout.session.completed','checkout.session.async_payment_succeeded'].includes(event.type)){const s=event.data?.object,id=s?.metadata?.wws_order_id;if(id&&uuid.test(id)){const o=await getOrder(c,id);if(!o.stripe_session_id)fail(503,'Order still initializing.');const verified=await paidSession(c,o,s.id);if(verified)await grantCourseAccess(c,o,verified);}}return response({received:true});}
