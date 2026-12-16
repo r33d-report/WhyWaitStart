@@ -151,6 +151,14 @@ async function learn(c, req, action) {
     completed: completed.map(row => row.lesson_id),
   });
 }
+function liveCodes() {
+  try {
+    const codes = JSON.parse(env().WWS_LIVE_TAX_CODES || '{}');
+    if (codes && Object.keys(codes).length && Object.entries(codes).every(([id,code]) =>
+      uuid.test(id) && typeof code === 'string' && /^txcd_[0-9]{8}$/.test(code))) return codes;
+  } catch { /* Unconfigured catalog. */ }
+  return null;
+}
 async function checkout(c,req){
  if(c.mode==='test'&&!await admin(c,req))fail(403,'Test checkout is available to administrators only.');
  const body=await req.json().catch(()=>null),ids=body?.ids;
@@ -159,13 +167,31 @@ async function checkout(c,req){
  if(!Array.isArray(ids)||ids.length<1||ids.length>10||ids.some(id=>typeof id!=='string'||!uuid.test(id))||new Set(ids).size!==ids.length)fail(400,'Invalid shopping bag.');
  if (body.kind !== undefined && (body.kind !== 'course' || ids.length !== 1)) fail(400,'Select one course to enroll.');
  const items=body.kind==='course'?[await courseItem(c,ids[0])]:await products(c,ids);
+ const codes = c.mode === 'live' ? liveCodes() : null;
+ for (const item of items) {
+   item.tax_code = c.mode === 'test' ? 'txcd_10000000' : codes?.[item.id];
+   if (!item.tax_code) fail(409,'Checkout is unavailable for this item.');
+ }
  const amount=items.reduce((s,p)=>s+p.price_cents,0),id=randomUUID(),receipt=randomBytes(32).toString('hex');
- await db(c,'/rest/v1/wws_orders',{method:'POST',body:{id,receipt_hash:sha(receipt),mode:c.mode,amount_cents:amount,items},prefer:'return=minimal'});
+ await db(c,'/rest/v1/wws_orders',{method:'POST',body:{id,receipt_hash:sha(receipt),mode:c.mode,amount_cents:amount,tax_behavior:'exclusive',items},prefer:'return=minimal'});
  const form=new URLSearchParams({mode:'payment', 'allowed_payment_method_types[0]':'card', 'managed_payments[enabled]':'false', 'metadata[wws_order_id]':id,'metadata[terms_version]':version,success_url:c.site+'/purchase?order='+id+'&session_id={CHECKOUT_SESSION_ID}#receipt='+receipt,cancel_url:c.site+(body.kind==='course'?'/#courses':'/#shop')});
+ form.set('automatic_tax[enabled]','true');
+ form.set('shipping_address_collection[allowed_countries][0]','US');
+ form.set('custom_text[shipping_address][message]','Enter your US address for tax calculation. Your purchase is delivered online only.');
  form.set('payment_intent_data[metadata][wws_order_id]',id);
  items.forEach((item,i)=>form.set('payment_intent_data[metadata][wws_item_'+(i+1)+']',
    item.id+' | '+item.price_cents+' cents | '+item.title.slice(0,180)));
- items.forEach((p,i)=>{const pre='line_items['+i+']';form.set(pre+'[quantity]','1');form.set(pre+'[price_data][currency]','usd');form.set(pre+'[price_data][unit_amount]',String(p.price_cents));form.set(pre+'[price_data][product_data][name]',p.title);});
+ items.forEach((item,i) => {
+   const line = 'line_items['+i+']';
+   const price = line+'[price_data]';
+   form.set(line+'[quantity]','1');
+   form.set(price+'[currency]','usd');
+   form.set(price+'[unit_amount]',String(item.price_cents));
+   form.set(price+'[tax_behavior]','exclusive');
+   form.set(price+'[product_data][name]',item.title);
+   form.set(price+'[product_data][tax_code]',item.tax_code);
+   form.set(price+'[product_data][metadata][wws_item_id]',item.id);
+ });
  const session=await stripe(c,'/checkout/sessions',form);
  if(session.livemode!==(c.mode==='live')||!session.url?.startsWith('https://checkout.stripe.com/'))fail(502,'Unexpected checkout response.');
  await db(c,'/rest/v1/wws_orders?id=eq.'+id,{method:'PATCH',body:{stripe_session_id:session.id},prefer:'return=minimal'});
@@ -196,7 +222,7 @@ async function refundAccess(c, order, pi) {
       const ids = allocation.split(',').map(x => x.trim());
       const items = ids.map(id => order.items.find(item => item.id === id));
       if (new Set(ids).size !== ids.length || items.some(item => !item || removed.has(item.id)) ||
-          items.reduce((sum,item) => sum + item.price_cents,0) !== r.amount) {
+          items.reduce((sum,item) => sum + (item.total_cents ?? item.price_cents),0) !== r.amount) {
         result.review = true;
         continue;
       }
@@ -204,20 +230,58 @@ async function refundAccess(c, order, pi) {
     }
     cursor = page.has_more ? '&starting_after=' + encodeURIComponent(page.data.at(-1).id) : '';
   } while (cursor);
-  if (result.refunded >= order.amount_cents) fail(403, 'This order has been refunded.');
+  if (result.refunded >= (order.total_cents ?? order.amount_cents)) fail(403, 'This order has been refunded.');
   if (result.review) console.warn('Review partial refund allocation for order', order.id);
   return result;
 }
+// Match each Stripe line to the server-side price snapshot, regardless of display order.
+function verifyTax(order, session) {
+  const reject = () => fail(403, 'Order totals could not be verified. Contact support.');
+  const address = session.collected_information?.shipping_details?.address;
+  const details = session.total_details;
+  const tax = details?.amount_tax;
+  const total = session.amount_total;
+  const pi = session.payment_intent;
+  const charge = pi.latest_charge;
+  const lines = session.line_items;
+  if (address?.country !== 'US' || !address.state || !session.automatic_tax?.enabled ||
+      session.automatic_tax.status !== 'complete' || !Number.isSafeInteger(tax) || tax < 0 ||
+      details.amount_discount !== 0 || (details.amount_shipping ?? 0) !== 0 ||
+      session.amount_subtotal !== order.amount_cents || total !== order.amount_cents + tax ||
+      pi.amount_received !== total || charge.amount !== total ||
+      pi.currency !== order.currency || charge.currency !== order.currency ||
+      !Array.isArray(lines?.data) || lines.has_more || lines.data.length !== order.items.length) reject();
+  const byId = new Map(lines.data.map(line => [line.price?.product?.metadata?.wws_item_id,line]));
+  let subtotal = 0, taxes = 0;
+  const items = order.items.map(item => {
+    const line = byId.get(item.id);
+    const code = line?.price?.product?.tax_code;
+    if (!line || line.quantity !== 1 || line.currency !== order.currency ||
+        line.price.tax_behavior !== 'exclusive' || (code?.id ?? code) !== item.tax_code ||
+        line.price.unit_amount !== item.price_cents || line.amount_subtotal !== item.price_cents ||
+        line.amount_discount !== 0 || !Number.isSafeInteger(line.amount_tax) || line.amount_tax < 0 ||
+        line.amount_total !== item.price_cents + line.amount_tax ||
+        (order.status === 'paid' && (item.tax_cents !== line.amount_tax || item.total_cents !== line.amount_total))) reject();
+    byId.delete(item.id);
+    subtotal += item.price_cents;
+    taxes += line.amount_tax;
+    return {...item,tax_cents:line.amount_tax,total_cents:line.amount_total};
+  });
+  if (subtotal !== order.amount_cents || taxes !== tax || (order.status === 'paid' &&
+      (order.total_cents !== total || order.tax_cents !== tax || order.tax_state !== address.state))) reject();
+  return {items,tax_cents:tax,total_cents:total,tax_state:address.state};
+}
 async function paidSession(c,o,id){
  if(typeof id!=='string'||!/^cs_(test|live)_[A-Za-z0-9_]+$/.test(id)||id!==o.stripe_session_id)fail(403,'Invalid purchase reference.');
- const s=await stripe(c,'/checkout/sessions/'+encodeURIComponent(id)+'?expand[]=payment_intent.latest_charge');
- if(s.metadata?.wws_order_id!==o.id||s.mode!=='payment'||s.livemode!==(c.mode==='live')||s.amount_total!==o.amount_cents||s.currency!==o.currency)fail(403,'Purchase could not be verified.');
+ const s=await stripe(c,'/checkout/sessions/'+encodeURIComponent(id)+'?expand[]=payment_intent.latest_charge'+(o.tax_behavior?'&expand[]=line_items.data.price.product':''));
+ if(s.metadata?.wws_order_id!==o.id||s.mode!=='payment'||s.livemode!==(c.mode==='live')||(!o.tax_behavior&&s.amount_total!==o.amount_cents)||s.currency!==o.currency)fail(403,'Purchase could not be verified.');
  if(s.payment_status!=='paid'||s.status!=='complete')return false;
  const pi=s.payment_intent,charge=pi?.latest_charge;
  if(pi?.status!=='succeeded'||!charge||charge.disputed)fail(403,'This purchase is not currently available. Contact support.');
- s.access = await refundAccess(c,o,pi);
+ const totals = o.tax_behavior ? verifyTax(o,s) : {};
+ s.access = await refundAccess(c,{...o,...totals},pi);
  const email = s.customer_details?.email?.trim().toLowerCase();
- const changes = o.status === 'paid' ? {} : {status:'paid', paid_at:new Date().toISOString()};
+ const changes = o.status === 'paid' ? {} : {...totals,status:'paid', paid_at:new Date().toISOString()};
  if (email && !o.document_email_hash && o.items.some(item => item.kind !== 'course')) {
    changes.document_email_hash = sha(email);
  }
@@ -246,7 +310,7 @@ async function documents(c, req) {
   // Only the verified account can claim unassigned orders. Never reassign on email change.
   await db(c, orders + '&document_owner=is.null&document_email_hash=eq.' + sha(buyer.email),
     {method:'PATCH',body:{document_owner:buyer.id},prefer:'return=minimal'});
-  const rows = await db(c, owned + '&select=id,paid_at,items,status,mode,document_email_hash,amount_cents,currency,stripe_session_id&order=paid_at.desc');
+  const rows = await db(c, owned + '&select=id,paid_at,items,status,mode,document_email_hash,amount_cents,tax_behavior,tax_state,tax_cents,total_cents,currency,stripe_session_id&order=paid_at.desc');
   const files = [];
   for (let i=0; i<rows.length; i+=4) {
     const groups = await Promise.all(rows.slice(i,i+4).map(async row => {
@@ -288,7 +352,7 @@ async function receipt(c,req){
  if(!session)return response({status:'pending'});
  if(b.item)return download(c,o,b.item,session.access);
  await grantCourseAccess(c,o,session);
- return response({status:'paid',mode:o.mode,amount:o.amount_cents,refunded:session.access.refunded,
+ return response({status:'paid',mode:o.mode,subtotal:o.amount_cents,tax:session.amount_total-o.amount_cents,amount:session.amount_total,refunded:session.access.refunded,
    items:o.items.map(({id,title,filename,kind})=>({id,title,filename,kind,refunded:session.access.removed.has(id)}))});
 }
 function verifiedEvent(c,raw,header){const parts=(header||'').split(','),t=parts.find(x=>x.startsWith('t='))?.slice(2);if(!/^\d+$/.test(t||'')||Math.abs(Date.now()/1000-Number(t))>300)fail(400,'Invalid webhook.');const sig=createHmac('sha256',c.webhook).update(t+'.').update(raw).digest('hex');if(!parts.filter(x=>x.startsWith('v1=')).some(x=>equal(x.slice(3),sig)))fail(400,'Invalid webhook.');try{return JSON.parse(raw)}catch{fail(400,'Invalid webhook.')}}
@@ -296,7 +360,7 @@ async function webhook(c,req){const event=verifiedEvent(c,await req.text(),req.h
 export async function GET(req){
  const c=config();if(!c)return response({mode:'disabled'});
  const testAllowed=c.mode==='test'&&await admin(c,req);
- const mode=c.mode==='live'?'live':testAllowed?'test':'disabled';
+ const mode=c.mode==='live'&&liveCodes()?'live':testAllowed?'test':'disabled';
  let courseIds=[];
  if(mode!=='disabled'&&courseSalesEnabled(c)) {
    try { courseIds=(await saleCourses(c)).map(course=>course.id); }
